@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""원준노래방 서버 무작위 검색 수집기.
+
+공식 6개 브랜드(금영KY, TJ태진, 은성, 뮤즈온라인/MoPlay, JW노래방,
+원곡노래방)를 무작위 질의로 Piped/Invidious 공개 인스턴스에서 검색해
+곡 후보(videoId, 제목, 채널)를 data/candidates.json 에 누적·중복 제거한다.
+
+표준 라이브러리만 사용한다. GitHub Actions에서 매시간 실행되는 것을
+전제로 하며, 로컬에서도 그대로 실행할 수 있다.
+
+환경변수:
+  QUERIES_PER_BRAND  브랜드당 질의 수 (기본 12)
+  MAX_CANDIDATES     후보 보관 상한 (기본 10000, 넘으면 오래된 것부터 제거)
+  CANDIDATES_PATH    출력 파일 경로 (기본: 스크립트 옆 data/candidates.json)
+"""
+import json
+import os
+import random
+import re
+import sys
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+# 노래방 본체와 같은 검색 소스(+여분 Piped 1곳). 질의마다 시작 소스를
+# 돌려가며 써서 한 인스턴스에 부하가 몰리지 않게 한다.
+SOURCES = [
+    ("piped", "https://api.piped.private.coffee"),
+    ("piped", "https://pipedapi.ducks.party"),
+    ("piped", "https://pipedapi.leptons.xyz"),
+    ("invidious", "https://yt.chocolatemoo53.com"),
+]
+
+BRANDS = [
+    {
+        "key": "ky",
+        "label": "금영KY",
+        "suffixes": ["금영노래방"],
+        "num": "KY",
+        "pattern": re.compile(r"금영\s*노래방|KY\s*노래방|KY\s*Karaoke|\bKY\.?\s*\d{3,}\b", re.I),
+        "channel_exact": re.compile(r"^\s*(KY|금영노래방)\s*$", re.I),
+    },
+    {
+        "key": "tj",
+        "label": "TJ태진",
+        "suffixes": ["TJ노래방", "태진노래방"],
+        "num": "TJ",
+        "pattern": re.compile(r"태진\s*노래방|TJ\s*노래방|TJ\s*Karaoke|\bTJ\.?\s*\d{3,}\b", re.I),
+        "channel_exact": re.compile(r"^\s*(TJ|태진노래방|TJ노래방)\s*$", re.I),
+    },
+    {
+        "key": "eunseong",
+        "label": "은성",
+        "suffixes": ["은성노래방", "은성반주기"],
+        "pattern": re.compile(r"은성\s*(노래방|반주기)"),
+    },
+    {
+        "key": "muse",
+        "label": "뮤즈온라인/MoPlay",
+        "suffixes": ["뮤즈온라인", "MoPlay노래방"],
+        "pattern": re.compile(r"뮤즈온라인|moplay", re.I),
+    },
+    {
+        "key": "jw",
+        "label": "JW노래방",
+        "suffixes": ["JW노래방", "JW Karaoke"],
+        "pattern": re.compile(r"jw\s*(노래방|karaoke)|jwplay", re.I),
+    },
+    {
+        "key": "original",
+        "label": "원곡노래방",
+        # 따옴표 없이는 "원곡" 일반 영상이 대부분이라 브랜드 질의를 고정한다.
+        "suffixes": ['"원곡노래방"'],
+        "pattern": re.compile(r"원곡\s*노래방"),
+    },
+]
+
+# 노래방 본체 isBannedChannelSong 과 같은 제외 목록.
+BANNED = [
+    "라이브데일리싱어", "livedailysinger",
+    "폴스타", "polstar",
+    "김꼬룡", "kimkkoryong",
+    "tj노래방라운지", "tjkaraokelounge",
+]
+
+WORDS = [
+    "사랑", "이별", "그리움", "추억", "눈물", "행복", "인생", "청춘", "밤", "별",
+    "달", "바람", "비", "눈", "봄", "여름", "가을", "겨울", "바다", "산",
+    "강", "고향", "엄마", "아버지", "친구", "연인", "그대", "당신", "마음", "꿈",
+    "희망", "세월", "시간", "약속", "미소", "노래", "춤", "술", "잔", "꽃",
+    "장미", "백합", "동백", "벚꽃", "단풍", "노을", "새벽", "황혼", "아침", "저녁",
+    "하늘", "구름", "햇살", "그림자", "향기", "소리", "목소리", "기억", "망각", "운명",
+    "인연", "재회", "작별", "귀향", "여행", "길", "다리", "역", "항구", "섬",
+    "마을", "도시", "거리", "창문", "문", "방", "집", "창가", "골목", "시장",
+    "학교", "졸업", "입학", "군대", "전역", "결혼", "축하", "생일", "감사", "미안",
+    "용서", "고백", "청혼", "키스", "포옹", "손", "눈빛", "미련", "후회", "그리워",
+    "보고싶다", "사랑해", "좋아해", "행복해", "슬퍼", "외로워", "쓸쓸", "쓸쓸해", "아파", "힘들",
+    "지쳐", "웃어", "울어", "춤춰", "노래해", "트로트", "발라드", "댄스", "힙합", "록",
+    "재즈", "포크", "7080", "8090", "최신곡", "인기곡", "명곡", "애창곡", "남자키", "여자키",
+    "원키", "듀엣", "합창", "어린이", "동요", "찬송", "군가", "민요", "타령", "아리랑",
+    "봄날", "여름밤", "가을밤", "겨울밤", "첫사랑", "짝사랑", "옛사랑", "새사랑", "진짜사랑", "가짜사랑",
+    "사랑이야기", "이별이야기",
+]
+
+VIDEO_ID_RE = re.compile(r"^[\w-]{11}$")
+USER_AGENT = "wonjun-karaoke-random-search/1.0 (+https://github.com/vicman3kr/wonjun-karaoke-random-search)"
+
+
+def is_banned(title, channel):
+    compact = re.sub(r"[^0-9a-z가-힣]", "", (title + " " + channel).lower())
+    return any(b in compact for b in BANNED)
+
+
+def detect_brand(title, channel):
+    text = title + " " + channel
+    for brand in BRANDS:
+        if brand["pattern"].search(text):
+            return brand["key"]
+        exact = brand.get("channel_exact")
+        if exact and exact.match(channel or ""):
+            return brand["key"]
+    return None
+
+
+def pick_query(rng, brand):
+    suffix = rng.choice(brand["suffixes"])
+    r = rng.random()
+    if r < 0.15 and brand.get("num"):
+        return "%s %d %s" % (brand["num"], rng.randint(10000, 89999), suffix)
+    if r < 0.7:
+        return "%s %s %s" % (rng.choice(WORDS), rng.choice(WORDS), suffix)
+    return "%s %s" % (rng.choice(WORDS), suffix)
+
+
+def fetch_json(url, timeout=10):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def parse_items(kind, data):
+    items = []
+    if kind == "invidious":
+        for it in data if isinstance(data, list) else []:
+            if not isinstance(it, dict) or it.get("type") != "video":
+                continue
+            items.append({
+                "id": it.get("videoId"),
+                "title": it.get("title") or "",
+                "channel": it.get("author") or "",
+                "duration": it.get("lengthSeconds"),
+            })
+    else:
+        for it in (data or {}).get("items") or []:
+            if not isinstance(it, dict):
+                continue
+            m = re.search(r"[?&]v=([\w-]{11})", it.get("url") or "")
+            items.append({
+                "id": m.group(1) if m else None,
+                "title": it.get("title") or "",
+                "channel": it.get("uploaderName") or "",
+                "duration": it.get("duration"),
+            })
+    return items
+
+
+def search(rng, query, start_idx):
+    """소스를 돌려가며 시도해 첫 성공 결과를 반환. (items, source_label)"""
+    enc = urllib.parse.quote(query)
+    for step in range(len(SOURCES)):
+        kind, base = SOURCES[(start_idx + step) % len(SOURCES)]
+        if kind == "invidious":
+            url = base + "/api/v1/search?type=video&q=" + enc
+        else:
+            url = base + "/search?filter=videos&q=" + enc
+        try:
+            data = fetch_json(url)
+        except Exception as exc:  # 인스턴스 다운·차단·타임아웃은 다음 소스로
+            print("  ! %s 실패 (%s)" % (base, exc), file=sys.stderr)
+            continue
+        items = parse_items(kind, data)
+        if items:
+            # Piped는 절반쯤 다음 페이지까지 이어서 더 모은다.
+            if kind == "piped" and isinstance(data, dict) and data.get("nextpage") and rng.random() < 0.5:
+                try:
+                    nxt = fetch_json(
+                        base + "/nextpage/search?nextpage="
+                        + urllib.parse.quote(str(data["nextpage"]))
+                        + "&filter=videos&q=" + enc
+                    )
+                    items += parse_items(kind, nxt)
+                except Exception:
+                    pass
+            return items, base
+    return [], None
+
+
+def load_existing(path):
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    rows = data.get("candidates") if isinstance(data, dict) else data
+    out = {}
+    for row in rows or []:
+        if isinstance(row, dict) and VIDEO_ID_RE.match(str(row.get("id") or "")):
+            out[row["id"]] = row
+    return out
+
+
+def main():
+    rng = random.Random()
+    queries_per_brand = int(os.environ.get("QUERIES_PER_BRAND", "12"))
+    max_candidates = int(os.environ.get("MAX_CANDIDATES", "10000"))
+    out_path = Path(os.environ.get(
+        "CANDIDATES_PATH",
+        str(Path(__file__).resolve().parent / "data" / "candidates.json"),
+    ))
+
+    existing = load_existing(out_path)
+    before = len(existing)
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    added = 0
+    source_cursor = rng.randrange(len(SOURCES))
+
+    brands = BRANDS[:]
+    rng.shuffle(brands)
+    for brand in brands:
+        brand_added = 0
+        for _ in range(queries_per_brand):
+            query = pick_query(rng, brand)
+            items, source = search(rng, query, source_cursor)
+            source_cursor += 1
+            for it in items:
+                vid = it["id"]
+                if not vid or not VIDEO_ID_RE.match(vid) or vid in existing:
+                    continue
+                title = str(it["title"]).strip()[:200]
+                channel = str(it["channel"]).strip()[:100]
+                if not title or is_banned(title, channel):
+                    continue
+                detected = detect_brand(title, channel)
+                if not detected:
+                    continue
+                dur = it["duration"]
+                if isinstance(dur, (int, float)) and dur and not (45 <= dur <= 720):
+                    continue
+                existing[vid] = {
+                    "id": vid,
+                    "title": title,
+                    "channel": channel,
+                    "brand": detected,
+                    "duration": int(dur) if isinstance(dur, (int, float)) and dur else None,
+                    "addedAt": now,
+                }
+                added += 1
+                brand_added += 1
+            time.sleep(0.3)  # 공개 인스턴스 예의상 간격
+        print("%s: +%d곡" % (brand["label"], brand_added))
+
+    rows = sorted(existing.values(), key=lambda r: r.get("addedAt") or "")
+    if len(rows) > max_candidates:
+        rows = rows[-max_candidates:]
+
+    payload = {
+        "updatedAt": now,
+        "count": len(rows),
+        "candidates": rows,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    tmp.replace(out_path)
+    print("총 %d곡 (기존 %d + 신규 %d) -> %s" % (len(rows), before, added, out_path))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
