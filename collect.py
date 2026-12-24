@@ -12,16 +12,28 @@
   QUERIES_PER_BRAND  브랜드당 질의 수 (기본 12)
   MAX_CANDIDATES     후보 보관 상한 (기본 10000, 넘으면 오래된 것부터 제거)
   CANDIDATES_PATH    출력 파일 경로 (기본: 스크립트 옆 data/candidates.json)
+  EMBED_CHECK_LIMIT  한 번 실행에서 임베드 확인할 곡 수 상한 (기본 1000)
+  EMBED_WORKERS      임베드 확인 동시 요청 수 (기본 8)
+
+임베드 확인: YouTube oEmbed 응답으로 판정한다. 200이면 임베드 가능
+(embed=true), 401/403이면 소유자가 임베드를 막은 곡(embed=false),
+404면 삭제·비공개(embed=false, embedStatus=404). 그 외 오류는
+미확인으로 남겨 다음 실행에서 다시 확인한다. 임베드 불가 곡도 지우지
+않고 표시만 한다 — 노래방이 외부재생 후보로 쓸 수 있기 때문이다.
+썸네일 존재 여부와 Invidious 스트림 목록은 임베드 불가 곡에서도
+나와서 재생 가능 신호로 쓰지 않는다(실측 확인).
 """
+import concurrent.futures
 import json
 import os
 import random
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # 노래방 본체와 같은 검색 소스(+여분 Piped 1곳). 질의마다 시작 소스를
@@ -197,6 +209,58 @@ def search(rng, query, start_idx):
     return [], None
 
 
+def check_embed(vid):
+    """oEmbed로 임베드 가능 여부 확인. (True/False/None, HTTP 상태)"""
+    url = "https://www.youtube.com/oembed?" + urllib.parse.urlencode({
+        "url": "https://www.youtube.com/watch?v=" + vid,
+        "format": "json",
+    })
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            resp.read()
+            return True, resp.status
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403, 404):
+            return False, exc.code
+        return None, exc.code
+    except Exception:
+        return None, None
+
+
+def check_embeds(existing, rng, limit, workers, now_dt):
+    """미확인 곡부터, 그다음 7일 넘게 지난 확인을 다시 확인한다."""
+    if limit <= 0:
+        return 0, 0, 0
+    unchecked = [r for r in existing.values() if "embed" not in r]
+    rng.shuffle(unchecked)  # 브랜드가 한쪽으로 몰리지 않게
+    stale_before = (now_dt - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale = sorted(
+        (r for r in existing.values()
+         if "embed" in r and (r.get("embedCheckedAt") or "") < stale_before),
+        key=lambda r: r.get("embedCheckedAt") or "",
+    )
+    targets = (unchecked + stale)[:limit]
+    if not targets:
+        return 0, 0, 0
+    now = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    ok = blocked = unknown = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        results = pool.map(lambda r: (r, check_embed(r["id"])), targets)
+        for row, (embed, status) in results:
+            if embed is None:
+                unknown += 1
+                continue
+            row["embed"] = embed
+            row["embedStatus"] = status
+            row["embedCheckedAt"] = now
+            if embed:
+                ok += 1
+            else:
+                blocked += 1
+    return ok, blocked, unknown
+
+
 def load_existing(path):
     if not path.exists():
         return {}
@@ -262,6 +326,12 @@ def main():
             time.sleep(0.3)  # 공개 인스턴스 예의상 간격
         print("%s: +%d곡" % (brand["label"], brand_added))
 
+    embed_limit = int(os.environ.get("EMBED_CHECK_LIMIT", "1000"))
+    embed_workers = int(os.environ.get("EMBED_WORKERS", "8"))
+    e_ok, e_blocked, e_unknown = check_embeds(
+        existing, rng, embed_limit, embed_workers, datetime.now(timezone.utc))
+    print("임베드 확인: 가능 %d, 불가 %d, 미확인(오류) %d" % (e_ok, e_blocked, e_unknown))
+
     rows = sorted(existing.values(), key=lambda r: r.get("addedAt") or "")
     if len(rows) > max_candidates:
         rows = rows[-max_candidates:]
@@ -269,13 +339,18 @@ def main():
     payload = {
         "updatedAt": now,
         "count": len(rows),
+        "embeddable": sum(1 for r in rows if r.get("embed") is True),
+        "embedBlocked": sum(1 for r in rows if r.get("embed") is False),
+        "embedUnknown": sum(1 for r in rows if "embed" not in r),
         "candidates": rows,
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     tmp.replace(out_path)
-    print("총 %d곡 (기존 %d + 신규 %d) -> %s" % (len(rows), before, added, out_path))
+    print("총 %d곡 (기존 %d + 신규 %d), 임베드 가능 %d / 불가 %d / 미확인 %d -> %s"
+          % (len(rows), before, added, payload["embeddable"],
+             payload["embedBlocked"], payload["embedUnknown"], out_path))
     return 0
 
 
