@@ -10,7 +10,10 @@
 
 환경변수:
   QUERIES_PER_BRAND  브랜드당 질의 수 (기본 12)
-  MAX_CANDIDATES     후보 보관 상한 (기본 10000, 넘으면 오래된 것부터 제거)
+  MAX_CANDIDATES     후보 보관 상한 (기본 50000, 넘으면 오래된 것부터 제거)
+                     곡당 약 220바이트라 5만 곡이면 파일이 약 11MB다.
+                     노래방이 시작할 때 이 파일을 통째로 받으므로,
+                     기기 다운로드·파싱 부담을 고려한 최대치다.
   CANDIDATES_PATH    출력 파일 경로 (기본: 스크립트 옆 data/candidates.json)
   EMBED_CHECK_LIMIT  한 번 실행에서 임베드 확인할 곡 수 상한 (기본 1000)
   EMBED_WORKERS      임베드 확인 동시 요청 수 (기본 8)
@@ -279,7 +282,7 @@ def load_existing(path):
 def main():
     rng = random.Random()
     queries_per_brand = int(os.environ.get("QUERIES_PER_BRAND", "12"))
-    max_candidates = int(os.environ.get("MAX_CANDIDATES", "10000"))
+    max_candidates = int(os.environ.get("MAX_CANDIDATES", "50000"))
     out_path = Path(os.environ.get(
         "CANDIDATES_PATH",
         str(Path(__file__).resolve().parent / "data" / "candidates.json"),
