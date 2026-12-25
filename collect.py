@@ -15,6 +15,7 @@
                      노래방이 시작할 때 이 파일을 통째로 받으므로,
                      기기 다운로드·파싱 부담을 고려한 최대치다.
   CANDIDATES_PATH    출력 파일 경로 (기본: 스크립트 옆 data/candidates.json)
+  CHOSUNG_PATH       초성 사전 파일 경로 (기본: 후보 파일 옆 chosung.json)
   EMBED_CHECK_LIMIT  한 번 실행에서 임베드 확인할 곡 수 상한 (기본 1000)
   EMBED_WORKERS      임베드 확인 동시 요청 수 (기본 8)
 
@@ -25,6 +26,11 @@
 않고 표시만 한다 — 노래방이 외부재생 후보로 쓸 수 있기 때문이다.
 썸네일 존재 여부와 Invidious 스트림 목록은 임베드 불가 곡에서도
 나와서 재생 가능 신호로 쓰지 않는다(실측 확인).
+
+제목정리: 수집 때마다 후보 제목에서 브랜드 표시를 떼고 제목(songTitle)과
+가수(artist)를 나눠 candidates.json에 함께 저장하고, 중복을 뺀
+제목·가수 목록을 data/chosung.json 초성 사전으로 자동 생성한다.
+노래방 본체는 이 사전을 받아 초성검색 확장에 쓴다.
 """
 import concurrent.futures
 import json
@@ -137,6 +143,124 @@ def detect_brand(title, channel):
         if exact and exact.match(channel or ""):
             return brand["key"]
     return None
+
+
+# --- 제목·가수 정리 -------------------------------------------------------
+# 브랜드별 제목 표기 순서가 다르다(실측):
+#   금영/TJ/은성/JW: "제목 - 가수" (JW는 "제목 / 가수 / JW Karaoke")
+#   뮤즈온라인/원곡노래방: "가수 - 제목"
+ARTIST_FIRST_BRANDS = {"muse", "original"}
+
+# 구간 자체가 브랜드·잡음이라 제목/가수가 될 수 없는 것들.
+NOISE_SEG_RE = re.compile(
+    r"^(?:ky|tj|jw|ky\s*karaoke|tj\s*karaoke|jw\s*karaoke|jwplay|"
+    r"금영\s*노래방|태진\s*노래방|tj\s*노래방|jw\s*노래방|은성\s*(?:노래방|반주기)|"
+    r"뮤즈온라인|모플레이|moplay|원곡\s*노래방|노래방|가라오케|karaoke|"
+    r"멜로디\s*제거|mr|ar|가사|반주|반주곡|원음|lyrics?|official|공식|"
+    r"남자키|여자키|남키|여키|원키|키\s*[+-]?\d+|[+-]\d+\s*키|"
+    r"(?:ky|tj)\.?\s*\d+|ost|mv)$",
+    re.I,
+)
+# 가수 자리에 와도 실제 가수가 아닌 분류어.
+GENERIC_ARTIST_RE = re.compile(
+    r"^(?:동요|어린이\s*동요|jw\s*동요|만화\s*주제곡|주제곡|찬송가|개편\s*찬송가\s*\d*\s*장?|"
+    r"민요|군가|합창|듀엣|mr|가사|반주)$",
+    re.I,
+)
+BRACKET_RE = re.compile(r"\[[^\]]*\]|\([^)]*\)|【[^】]*】|《[^》]*》|<[^>]*>")
+SEG_SPLIT_RE = re.compile(r"\s+[-–—|/·:;~ㅣ]\s+|\s*[-–—|]\s+|\s+/\s+")
+
+
+def _clean_seg(seg):
+    seg = seg.strip(" \t\r\n*_·-–—|/.,'\"“”‘’")
+    # 구간 안에 남은 브랜드·잡음 꼬리 제거 (예: "조용필 노래방",
+    # "원곡노래방 Karaoke MR 가사"처럼 겹친 꼬리도 반복해서 뗀다)
+    for _ in range(5):
+        new = re.sub(
+            r"\s*(?:원곡\s*노래방|금영\s*노래방|태진\s*노래방|tj\s*노래방|"
+            r"노래방|가라오케|karaoke|금영|태진|반주곡?|멜로디\s*제거|"
+            r"가사|lyrics?|원음|mr|ar)\s*$",
+            "", seg, flags=re.I,
+        ).strip()
+        if new == seg:
+            break
+        seg = new
+    return seg.strip(" \t*_·-–—|/.,'\"“”‘’")
+
+
+def parse_title_artist(title, channel, brand):
+    """후보 제목에서 브랜드 표시를 떼고 (제목, 가수)를 나눈다.
+
+    괄호 안은 브랜드·곡번호·피처링·버전 표시가 대부분이라 통째로 뺀다.
+    가수를 못 찾으면 가수는 빈 문자열이다.
+    """
+    t = BRACKET_RE.sub(" ", str(title or ""))
+    t = re.sub(r"\b(?:ky|tj)\.?\s*\d{3,}\b", " ", t, flags=re.I)
+    t = re.sub(r"곡번호\s*:?\s*\d+", " ", t)
+    t = re.sub(r"#\S+", " ", t)  # 해시태그는 제목이 아니다
+    t = re.sub(r"\s+", " ", t).strip()
+    # "금영노래방 반주곡 가수 - 제목" 같은 비공식 표기는 가수가 앞이다
+    m = re.match(r"^(?:금영|태진|tj)\s*노래방\s*반주곡\s+(.+?)\s*[-–—]\s*(.+)$", t, re.I)
+    if m:
+        return _clean_seg(m.group(2))[:80], _clean_seg(m.group(1))[:40]
+    segs = []
+    for part in SEG_SPLIT_RE.split(t):
+        seg = _clean_seg(part)
+        if not seg or NOISE_SEG_RE.match(seg):
+            continue
+        if seg not in segs:
+            segs.append(seg)
+    if not segs:
+        return "", ""
+    if len(segs) == 1:
+        song_title, artist = segs[0], ""
+    elif brand in ARTIST_FIRST_BRANDS:
+        artist, song_title = segs[0], " - ".join(segs[1:])
+    else:
+        song_title, artist = segs[0], segs[1]
+    # "#2키내림 제목"처럼 키 표시가 제목 앞에 붙은 경우
+    song_title = re.sub(r"^[+-]?\d+\s*키\s*(?:내림|올림|다운|업)?\s+", "", song_title).strip()
+    # "조용필 7집 사랑하기 때문에"처럼 앨범 표시가 제목 앞에 붙은 경우
+    m = re.match(r"^.+?\s+\d+\s*집\.?\s+(.+)$", song_title)
+    if m:
+        song_title = m.group(1).strip()
+    # 제목 앞에 가수 이름이 다시 붙어 있으면 뗀다
+    if artist and song_title.startswith(artist + " "):
+        song_title = song_title[len(artist):].strip()
+    artist = re.sub(r"\s+노래$", "", artist).strip()
+    if GENERIC_ARTIST_RE.match(artist) or NOISE_SEG_RE.match(artist):
+        artist = ""
+    if len(artist) > 40:
+        artist = artist[:40].rstrip()
+    return song_title[:80].strip(), artist
+
+
+CHO = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"
+
+
+def chosung_of(text):
+    out = []
+    for ch in str(text or ""):
+        code = ord(ch) - 0xAC00
+        if 0 <= code < 11172:
+            out.append(CHO[code // 588])
+        elif ch.isalnum():
+            out.append(ch.lower())
+    return "".join(out)
+
+
+def build_chosung_entries(rows):
+    """제목·가수 중복을 뺀 초성 사전 항목 [제목, 가수] 목록."""
+    seen = {}
+    for row in rows:
+        song_title = (row.get("songTitle") or "").strip()
+        artist = (row.get("artist") or "").strip()
+        if not song_title:
+            continue
+        if len(chosung_of(song_title)) < 2 and len(chosung_of(artist)) < 2:
+            continue
+        seen[(song_title, artist)] = [song_title, artist]
+    return sorted(seen.values(), key=lambda e: (e[0], e[1]))
 
 
 def pick_query(rng, brand):
@@ -339,18 +463,47 @@ def main():
     if len(rows) > max_candidates:
         rows = rows[-max_candidates:]
 
+    # 제목·가수 정리: 기존 후보까지 매번 다시 나눠 규칙 개선이 전체에 반영된다.
+    for row in rows:
+        song_title, artist = parse_title_artist(
+            row.get("title"), row.get("channel"), row.get("brand"))
+        row["songTitle"] = song_title
+        row["artist"] = artist
+    titled = sum(1 for r in rows if r.get("songTitle"))
+    with_artist = sum(1 for r in rows if r.get("artist"))
+
     payload = {
         "updatedAt": now,
         "count": len(rows),
         "embeddable": sum(1 for r in rows if r.get("embed") is True),
         "embedBlocked": sum(1 for r in rows if r.get("embed") is False),
         "embedUnknown": sum(1 for r in rows if "embed" not in r),
+        "titled": titled,
+        "withArtist": with_artist,
         "candidates": rows,
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     tmp.replace(out_path)
+
+    # 초성 사전: 제목·가수 중복을 뺀 [제목, 가수] 목록을 따로 자동 생성한다.
+    entries = build_chosung_entries(rows)
+    chosung_path = Path(os.environ.get(
+        "CHOSUNG_PATH", str(out_path.parent / "chosung.json")))
+    chosung_payload = {
+        "updatedAt": now,
+        "count": len(entries),
+        "entries": entries,
+    }
+    chosung_path.parent.mkdir(parents=True, exist_ok=True)
+    ctmp = chosung_path.with_suffix(".json.tmp")
+    ctmp.write_text(
+        json.dumps(chosung_payload, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8")
+    ctmp.replace(chosung_path)
+    print("제목정리: 제목 %d곡, 가수까지 %d곡, 초성 사전 %d항목 -> %s"
+          % (titled, with_artist, len(entries), chosung_path))
     print("총 %d곡 (기존 %d + 신규 %d), 임베드 가능 %d / 불가 %d / 미확인 %d -> %s"
           % (len(rows), before, added, payload["embeddable"],
              payload["embedBlocked"], payload["embedUnknown"], out_path))
