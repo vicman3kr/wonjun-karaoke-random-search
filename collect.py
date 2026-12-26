@@ -5,19 +5,27 @@
 원곡노래방)를 무작위 질의로 Piped/Invidious 공개 인스턴스에서 검색해
 곡 후보(videoId, 제목, 채널)를 data/candidates.json 에 누적·중복 제거한다.
 
-표준 라이브러리만 사용한다. GitHub Actions에서 매시간 실행되는 것을
-전제로 하며, 로컬에서도 그대로 실행할 수 있다.
+표준 라이브러리만 사용한다. GitHub Actions에서 15분마다 실행되는 것을
+전제로 하며, 로컬에서도 그대로 실행할 수 있다. 검색은 병렬로 돌리고,
+죽은 검색 소스는 그 실행 동안 건너뛰어 한 소스의 장애가 전체 수집을
+늦추지 않게 한다.
 
 환경변수:
-  QUERIES_PER_BRAND  브랜드당 질의 수 (기본 12)
-  MAX_CANDIDATES     후보 보관 상한 (기본 50000, 넘으면 오래된 것부터 제거)
-                     곡당 약 220바이트라 5만 곡이면 파일이 약 11MB다.
-                     노래방이 시작할 때 이 파일을 통째로 받으므로,
-                     기기 다운로드·파싱 부담을 고려한 최대치다.
+  QUERIES_PER_BRAND  브랜드당 질의 수 (기본 36, 15분마다 실행)
+  SEARCH_WORKERS     검색 동시 요청 수 (기본 6)
+  MAX_CANDIDATES     후보 보관 상한 (기본 80000, 넘으면 오래된 것부터 제거)
+                     후보는 압축 배열 형식(format=2)으로 저장해 곡당
+                     약 150바이트라 8만 곡이어도 파일이 약 12MB다.
+                     노래방은 첫 화면 뒤 유휴 시간에 받고, 이미 아는
+                     곡은 빼고 검증 대기열도 상한을 둬 기기 부담을 줄인다.
   CANDIDATES_PATH    출력 파일 경로 (기본: 스크립트 옆 data/candidates.json)
   CHOSUNG_PATH       초성 사전 파일 경로 (기본: 후보 파일 옆 chosung.json)
-  EMBED_CHECK_LIMIT  한 번 실행에서 임베드 확인할 곡 수 상한 (기본 1000)
-  EMBED_WORKERS      임베드 확인 동시 요청 수 (기본 8)
+  EMBED_CHECK_LIMIT  한 번 실행에서 임베드 확인할 곡 수 상한 (기본 2500)
+  EMBED_WORKERS      임베드 확인 동시 요청 수 (기본 16)
+  POPULAR_PATH       인기곡 차트 파일 경로 (기본: 후보 파일 옆 popular.json)
+  POPULAR_LIMIT      인기곡 목록에 담을 곡 수 상한 (기본 48)
+  POPULAR_CHART      0이면 TJ 차트 갱신을 건너뜀 (기본 1)
+  POPULAR_FORCE      1이면 오늘 이미 갱신했어도 차트를 다시 만듦 (기본 0)
 
 임베드 확인: YouTube oEmbed 응답으로 판정한다. 200이면 임베드 가능
 (embed=true), 401/403이면 소유자가 임베드를 막은 곡(embed=false),
@@ -31,6 +39,15 @@
 가수(artist)를 나눠 candidates.json에 함께 저장하고, 중복을 뺀
 제목·가수 목록을 data/chosung.json 초성 사전으로 자동 생성한다.
 노래방 본체는 이 사전을 받아 초성검색 확장에 쓴다.
+
+인기곡 차트: 곡 후보 수집은 매시간이지만 차트는 매일 한 번만
+갱신한다. 한국 날짜가 바뀐 뒤 첫 수집에서만 TJ미디어 공식
+TOP100 차트(당월 1일~오늘, tjmedia.com/chart/top100 가 쓰는 공개
+API)를 받아, 순위대로 후보 곡과 맞춰 data/popular.json 을 자동
+생성하고, 그날 나머지 수집에서는 기존 파일을 그대로 둔다. 노래방
+본체는 이 파일을 받아 인기곡 목록을 차트 순위로 갱신한다. 차트
+받기에 실패하면 기존 popular.json 을 그대로 두고 다음 수집에서
+다시 시도한다(성공할 때까지는 그날의 한 번으로 치지 않는다).
 """
 import concurrent.futures
 import json
@@ -38,7 +55,9 @@ import os
 import random
 import re
 import sys
+import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -49,10 +68,33 @@ from pathlib import Path
 # 돌려가며 써서 한 인스턴스에 부하가 몰리지 않게 한다.
 SOURCES = [
     ("piped", "https://api.piped.private.coffee"),
+    ("invidious", "https://yt.chocolatemoo53.com"),
     ("piped", "https://pipedapi.ducks.party"),
     ("piped", "https://pipedapi.leptons.xyz"),
-    ("invidious", "https://yt.chocolatemoo53.com"),
+    ("piped", "https://pipedapi.kavin.rocks"),
+    ("piped", "https://api.piped.video"),
+    ("invidious", "https://invidious.tiekoetter.com"),
 ]
+# 소스별 연속 실패 횟수. 2번 연속 실패하면 그 실행에서는 건너뛴다.
+# 죽은 소스를 질의마다 다시 두드리면 타임아웃만 쌓여 수집이 몇 배로
+# 느려진다(실측: 소스 4곳 중 2곳이 502인 상태에서 72개 질의가
+# 2분 넘게 끝나지 않음). 다음 실행에서는 다시 시도하므로 소스가
+# 살아나면 자동으로 다시 쓰인다.
+_source_failures = {}
+_source_lock = threading.Lock()
+
+
+def _source_dead(base):
+    with _source_lock:
+        return _source_failures.get(base, 0) >= 2
+
+
+def _source_result(base, ok):
+    with _source_lock:
+        if ok:
+            _source_failures[base] = 0
+        else:
+            _source_failures[base] = _source_failures.get(base, 0) + 1
 
 BRANDS = [
     {
@@ -123,6 +165,15 @@ WORDS = [
     "원키", "듀엣", "합창", "어린이", "동요", "찬송", "군가", "민요", "타령", "아리랑",
     "봄날", "여름밤", "가을밤", "겨울밤", "첫사랑", "짝사랑", "옛사랑", "새사랑", "진짜사랑", "가짜사랑",
     "사랑이야기", "이별이야기",
+    "그리운", "보고픈", "잊지못해", "돌아와", "떠나지마", "기다릴게", "약속해", "영원히", "순간", "추억속",
+    "첫눈", "첫비", "첫키스", "설렘", "두근", "심장", "눈물방울", "한숨", "미련없이", "후회없이",
+    "인생길", "세월아", "청춘아", "고향길", "귀향길", "타향", "객지", "나그네", "방랑", "유랑",
+    "술한잔", "막걸리", "소주", "맥주", "포장마차", "선술집", "밤거리", "새벽길", "달빛", "별빛",
+    "장미꽃", "들꽃", "코스모스", "해바라기", "진달래", "철쭉", "목련", "라일락", "아카시아", "은행잎",
+    "봄비", "여름비", "가을비", "겨울비", "소나기", "장마", "태풍", "눈보라", "서리", "얼음",
+    "어머니", "아버지", "할머니", "할아버지", "아들", "딸", "형제", "자매", "가족", "식구",
+    "군인", "병사", "전우", "휴가", "면회", "편지", "소포", "기차", "버스", "배",
+    "1980", "1990", "2000", "7080가요", "8090가요", "트로트메들리", "성인가요", "전통가요", "신곡", "최신",
 ]
 
 VIDEO_ID_RE = re.compile(r"^[\w-]{11}$")
@@ -263,17 +314,51 @@ def build_chosung_entries(rows):
     return sorted(seen.values(), key=lambda e: (e[0], e[1]))
 
 
-def pick_query(rng, brand):
+def pick_query(rng, brand, pool=None):
+    """질의 하나를 만든다. pool은 기존 후보의 (가수 목록, 제목 단어 목록).
+
+    일반 단어 조합만으로는 같은 곡만 반복해서 돌아오므로, 이미 모은
+    곡의 가수·제목 단어로도 검색해 다른 브랜드 버전과 같은 가수의
+    다른 곡을 끌어온다. 포화를 늦추는 핵심이다.
+    """
     suffix = rng.choice(brand["suffixes"])
     r = rng.random()
-    if r < 0.15 and brand.get("num"):
+    artists, title_words = pool or ([], [])
+    if r < 0.10 and brand.get("num"):
         return "%s %d %s" % (brand["num"], rng.randint(10000, 89999), suffix)
-    if r < 0.7:
+    if r < 0.32 and artists:
+        return "%s %s" % (rng.choice(artists), suffix)
+    if r < 0.50 and title_words:
+        w = rng.choice(title_words)
+        if rng.random() < 0.4:
+            w2 = rng.choice(title_words)
+            if w2 != w:
+                w = w + " " + w2
+        return "%s %s" % (w, suffix)
+    if r < 0.82:
         return "%s %s %s" % (rng.choice(WORDS), rng.choice(WORDS), suffix)
     return "%s %s" % (rng.choice(WORDS), suffix)
 
 
-def fetch_json(url, timeout=10):
+def build_query_pool(existing):
+    """기존 후보에서 가수 이름과 제목 단어 목록을 만든다."""
+    artists = []
+    words = []
+    seen_a = set()
+    seen_w = set()
+    for row in existing.values():
+        artist = (row.get("artist") or "").strip()
+        if artist and artist not in seen_a and len(artist) >= 2:
+            seen_a.add(artist)
+            artists.append(artist)
+        for w in re.split(r"[^0-9a-z가-힣]+", (row.get("songTitle") or "").lower()):
+            if len(w) >= 2 and w not in seen_w:
+                seen_w.add(w)
+                words.append(w)
+    return artists, words
+
+
+def fetch_json(url, timeout=6):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", "replace"))
@@ -305,11 +390,18 @@ def parse_items(kind, data):
     return items
 
 
-def search(rng, query, start_idx):
-    """소스를 돌려가며 시도해 첫 성공 결과를 반환. (items, source_label)"""
+def search(query, start_idx, pages=2):
+    """소스를 돌려가며 시도해 첫 성공 결과를 반환. (items, source_label)
+
+    죽은 소스(연속 2회 실패)는 건너뛰고, 성공한 소스에서는 다음
+    페이지까지 이어서 받아 질의 하나당 곡 수를 늘린다(Piped
+    nextpage, Invidious page=2 모두 실측으로 다른 곡이 돌아옴).
+    """
     enc = urllib.parse.quote(query)
     for step in range(len(SOURCES)):
         kind, base = SOURCES[(start_idx + step) % len(SOURCES)]
+        if _source_dead(base):
+            continue
         if kind == "invidious":
             url = base + "/api/v1/search?type=video&q=" + enc
         else:
@@ -317,22 +409,35 @@ def search(rng, query, start_idx):
         try:
             data = fetch_json(url)
         except Exception as exc:  # 인스턴스 다운·차단·타임아웃은 다음 소스로
+            _source_result(base, False)
             print("  ! %s 실패 (%s)" % (base, exc), file=sys.stderr)
             continue
         items = parse_items(kind, data)
-        if items:
-            # Piped는 절반쯤 다음 페이지까지 이어서 더 모은다.
-            if kind == "piped" and isinstance(data, dict) and data.get("nextpage") and rng.random() < 0.5:
-                try:
+        if not items:
+            _source_result(base, False)
+            continue
+        _source_result(base, True)
+        # 다음 페이지까지 이어서 더 모은다. 실패해도 첫 페이지는 쓴다.
+        for page in range(2, pages + 1):
+            try:
+                if kind == "invidious":
+                    nxt = fetch_json(
+                        base + "/api/v1/search?type=video&page=%d&q=" % page + enc)
+                elif isinstance(data, dict) and data.get("nextpage"):
                     nxt = fetch_json(
                         base + "/nextpage/search?nextpage="
                         + urllib.parse.quote(str(data["nextpage"]))
-                        + "&filter=videos&q=" + enc
-                    )
-                    items += parse_items(kind, nxt)
-                except Exception:
-                    pass
-            return items, base
+                        + "&filter=videos&q=" + enc)
+                    data = nxt
+                else:
+                    break
+                more = parse_items(kind, nxt)
+                if not more:
+                    break
+                items += more
+            except Exception:
+                break
+        return items, base
     return [], None
 
 
@@ -356,12 +461,12 @@ def check_embed(vid):
 
 
 def check_embeds(existing, rng, limit, workers, now_dt):
-    """미확인 곡부터, 그다음 7일 넘게 지난 확인을 다시 확인한다."""
+    """미확인 곡부터, 그다음 30일 넘게 지난 확인을 다시 확인한다."""
     if limit <= 0:
         return 0, 0, 0
     unchecked = [r for r in existing.values() if "embed" not in r]
     rng.shuffle(unchecked)  # 브랜드가 한쪽으로 몰리지 않게
-    stale_before = (now_dt - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale_before = (now_dt - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
     stale = sorted(
         (r for r in existing.values()
          if "embed" in r and (r.get("embedCheckedAt") or "") < stale_before),
@@ -388,7 +493,290 @@ def check_embeds(existing, rng, limit, workers, now_dt):
     return ok, blocked, unknown
 
 
+
+# --- 인기곡 차트 (TJ미디어 공식 TOP100) -----------------------------------
+# tjmedia.com/chart/top100 페이지가 쓰는 공개 API. CORS 허용 헤더가 없어
+# 노래방 기기에서 직접 받을 수 없으므로, 이 서버 수집이 대신 받아
+# data/popular.json 으로 만들어 둔다. 기간은 페이지 기본값과 같은
+# 당월 1일~오늘(KST)이다.
+TJ_CHART_URL = "https://www.tjmedia.com/legacy/api/topAndHot100"
+KST = timezone(timedelta(hours=9))
+BRAND_RANK = {"ky": 0, "eunseong": 1, "muse": 2, "jw": 3, "original": 4, "tj": 5}
+
+
+def _chart_clean(text):
+    """차트 문자열의 보이지 않는 문자(제로폭 등)를 떼고 공백을 정리한다."""
+    text = unicodedata.normalize("NFKC", str(text or ""))
+    text = re.sub(r"[\u200b-\u200f\ufeff]", "", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _chart_display(text):
+    """표시용 제목·가수: 괄호 안 부제(OST 표기 등)를 뗀다."""
+    text = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", _chart_clean(text))
+    return re.sub(r"\s+", " ", text).strip(" -·")
+
+
+def _norm_key(text):
+    text = unicodedata.normalize("NFKC", str(text or "")).lower()
+    text = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", text)
+    return re.sub(r"[^0-9a-z가-힣ぁ-んァ-ヶ一-龥]", "", text)
+
+
+def fetch_tj_chart(now_dt=None, attempts=3):
+    """TJ TOP100 차트를 받아 [{rank,title,artist,tjNo}] 로 돌려준다.
+
+    응답이 중간에 끊기는 일이 있어(실측) 몇 번 다시 시도한다.
+    전부 실패하면 예외를 올려 호출 쪽이 기존 파일을 유지하게 한다.
+    """
+    now_kst = (now_dt or datetime.now(timezone.utc)).astimezone(KST)
+    start = now_kst.strftime("%Y-%m-01")
+    end = now_kst.strftime("%Y-%m-%d")
+    body = urllib.parse.urlencode({
+        "chartType": "TOP",
+        "searchStartDate": start,
+        "searchEndDate": end,
+        "strType": "",
+    }).encode("utf-8")
+    last_exc = None
+    for attempt in range(attempts):
+        req = urllib.request.Request(TJ_CHART_URL, data=body, headers={
+            "User-Agent": USER_AGENT,
+            "Referer": "https://www.tjmedia.com/chart/top100",
+            "Accept": "application/json",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            items = ((data.get("resultData") or {}).get("items")) or []
+            chart = []
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                title = _chart_clean(it.get("indexTitle"))
+                artist = _chart_clean(it.get("indexSong"))
+                if not title:
+                    continue
+                try:
+                    rank = int(it.get("rank") or len(chart) + 1)
+                except (TypeError, ValueError):
+                    rank = len(chart) + 1
+                chart.append({
+                    "rank": rank,
+                    "title": title,
+                    "artist": artist,
+                    "tjNo": str(it.get("pro") or ""),
+                })
+            if len(chart) < 10:
+                raise ValueError("차트 곡이 너무 적음: %d곡" % len(chart))
+            chart.sort(key=lambda x: x["rank"])
+            return chart, start, end
+        except Exception as exc:  # 끊긴 응답·일시 오류는 다시 시도
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(2 + attempt * 3)
+    raise last_exc
+
+
+def _match_score(row, chart_artist):
+    """후보 곡이 차트 곡의 반주로 얼마나 맞는지 (낮을수록 좋음)."""
+    embed = row.get("embed")
+    score = 0 if embed is True else (40 if embed is None else 80)
+    score += BRAND_RANK.get(row.get("brand"), 6) * 4
+    cand_artist = _norm_key(row.get("artist"))
+    want_artist = _norm_key(chart_artist)
+    if cand_artist and want_artist:
+        if cand_artist == want_artist:
+            score -= 30
+        elif cand_artist in want_artist or want_artist in cand_artist:
+            score -= 15
+        else:
+            score += 25
+    else:
+        score += 5
+    if re.search(r"멜로디\s*제거|남자키|여자키|[+-]\d+\s*키", row.get("title") or ""):
+        score += 12
+    return score
+
+
+def build_popular(chart, rows, limit=48):
+    """차트 순위대로 후보 곡과 맞춰 인기곡 목록을 만든다.
+
+    제목이 정확히 맞는 후보 중에서 임베드 가능·공식 브랜드·가수 일치
+    순으로 고른다. 맞는 곡이 없는 차트 곡은 건너뛰고 다음 순위로
+    채운다. 같은 영상은 한 번만 넣는다.
+    """
+    by_title = {}
+    for row in rows:
+        key = _norm_key(row.get("songTitle"))
+        if key:
+            by_title.setdefault(key, []).append(row)
+    songs = []
+    used = set()
+    for entry in chart:
+        if len(songs) >= limit:
+            break
+        pool = [r for r in by_title.get(_norm_key(entry["title"]), [])
+                if r["id"] not in used and not is_banned(r.get("title"), r.get("channel"))]
+        if not pool:
+            continue
+        best = min(pool, key=lambda r: _match_score(r, entry["artist"]))
+        used.add(best["id"])
+        dur = best.get("duration")
+        dur_text = ""
+        if isinstance(dur, (int, float)) and dur:
+            dur_text = "%d:%02d" % (int(dur) // 60, int(dur) % 60)
+        title = _chart_display(entry["title"]) or _chart_display(best.get("songTitle"))
+        artist = _chart_display(entry["artist"]) or _chart_display(best.get("artist"))
+        songs.append({
+            "rank": entry["rank"],
+            "id": best["id"],
+            "title": (title + " - " + artist) if artist else title,
+            "channel": str(best.get("channel") or "")[:100],
+            "duration": dur_text,
+            "brand": best.get("brand") or "",
+            "chartTitle": entry["title"],
+            "chartArtist": entry["artist"],
+            "tjNo": entry.get("tjNo") or "",
+        })
+    return songs
+
+
+def _popular_updated_today(popular_path, now_dt):
+    """기존 popular.json 이 오늘(KST) 이미 갱신됐으면 True.
+
+    updatedAt(UTC ISO)을 KST 날짜로 바꿔 오늘 날짜와 비교한다.
+    파일이 없거나 읽을 수 없거나 곡이 너무 적으면 False 를 돌려
+    다시 만들게 한다.
+    """
+    try:
+        data = json.loads(popular_path.read_text(encoding="utf-8"))
+        songs = data.get("songs") or []
+        if len(songs) < 10:
+            return False
+        updated = datetime.strptime(
+            str(data.get("updatedAt") or ""), "%Y-%m-%dT%H:%M:%SZ"
+        ).replace(tzinfo=timezone.utc)
+    except Exception:
+        return False
+    today_kst = (now_dt or datetime.now(timezone.utc)).astimezone(KST).date()
+    return updated.astimezone(KST).date() == today_kst
+
+
+def update_popular(rows, out_path, now_iso, now_dt):
+    """TJ 차트를 받아 popular.json 을 갱신한다. 실패하면 기존 파일 유지.
+
+    매일 한 번만 갱신한다: 오늘(KST) 이미 성공한 파일이 있으면
+    차트를 다시 받지 않고 건너뛴다. 곡 후보 수집 자체는 매시간
+    그대로 돈다. POPULAR_FORCE=1 이면 강제로 다시 만든다.
+    """
+    if os.environ.get("POPULAR_CHART", "1") == "0":
+        print("인기곡 차트: 건너뜀 (POPULAR_CHART=0)")
+        return None
+    popular_path = Path(os.environ.get(
+        "POPULAR_PATH", str(out_path.parent / "popular.json")))
+    if (os.environ.get("POPULAR_FORCE", "0") != "1"
+            and _popular_updated_today(popular_path, now_dt)):
+        print("인기곡 차트: 오늘 이미 갱신됨, 건너뜀 (매일 한 번)")
+        return None
+    try:
+        limit = int(os.environ.get("POPULAR_LIMIT", "48"))
+    except ValueError:
+        limit = 48
+    try:
+        chart, start, end = fetch_tj_chart(now_dt)
+        songs = build_popular(chart, rows, limit=max(1, limit))
+        if len(songs) < 10:
+            raise ValueError("맞는 곡이 너무 적음: %d곡" % len(songs))
+    except Exception as exc:
+        print("인기곡 차트 갱신 실패, 기존 파일 유지: %s" % exc, file=sys.stderr)
+        return None
+    payload = {
+        "updatedAt": now_iso,
+        "source": "TJ미디어 TOP100",
+        "sourceUrl": "https://www.tjmedia.com/chart/top100",
+        "periodStart": start,
+        "periodEnd": end,
+        "chartCount": len(chart),
+        "count": len(songs),
+        "songs": songs,
+    }
+    popular_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = popular_path.with_suffix(".json.tmp")
+    tmp.write_text(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8")
+    tmp.replace(popular_path)
+    print("인기곡 차트: TJ TOP100 %s~%s, %d곡 중 %d곡 맞춤 -> %s"
+          % (start, end, len(chart), len(songs), popular_path))
+    return payload
+
+
+def _epoch(iso):
+    try:
+        return int(datetime.strptime(str(iso or ""), "%Y-%m-%dT%H:%M:%SZ")
+                   .replace(tzinfo=timezone.utc).timestamp())
+    except Exception:
+        return 0
+
+
+def _iso(epoch):
+    try:
+        epoch = int(epoch)
+    except (TypeError, ValueError):
+        return ""
+    if epoch <= 0:
+        return ""
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def compact_payload(rows, now):
+    """후보를 압축 배열 형식(format=2)으로 만든다.
+
+    행: [id, 제목, 채널번호, 길이초, 추가시각(epoch), 임베드(1/0/-1),
+         임베드상태, 임베드확인시각(epoch), 곡제목, 가수, 브랜드번호]
+    채널·브랜드는 사전(channels/brands) 번호로 줄인다. 객체 형식
+    곡당 약 329바이트가 약 151바이트로 줄어, 상한을 8만 곡으로
+    올려도 파일 크기가 지금 2만4천 곡 객체 형식과 비슷하다.
+    노래방 본체 v369부터 이 형식을 읽고, 옛 객체 형식도 계속 읽는다.
+    """
+    channels = sorted({str(r.get("channel") or "") for r in rows})
+    brands = sorted({str(r.get("brand") or "") for r in rows})
+    cmap = {c: i for i, c in enumerate(channels)}
+    bmap = {b: i for i, b in enumerate(brands)}
+    out_rows = []
+    for r in rows:
+        embed = r.get("embed")
+        out_rows.append([
+            r["id"],
+            str(r.get("title") or "")[:200],
+            cmap[str(r.get("channel") or "")],
+            r.get("duration"),
+            _epoch(r.get("addedAt")),
+            1 if embed is True else (-1 if embed is False else 0),
+            r.get("embedStatus"),
+            _epoch(r.get("embedCheckedAt")),
+            str(r.get("songTitle") or "")[:80],
+            str(r.get("artist") or "")[:40],
+            bmap[str(r.get("brand") or "")],
+        ])
+    return {
+        "format": 2,
+        "updatedAt": now,
+        "count": len(rows),
+        "embeddable": sum(1 for r in rows if r.get("embed") is True),
+        "embedBlocked": sum(1 for r in rows if r.get("embed") is False),
+        "embedUnknown": sum(1 for r in rows if "embed" not in r),
+        "titled": sum(1 for r in rows if r.get("songTitle")),
+        "withArtist": sum(1 for r in rows if r.get("artist")),
+        "channels": channels,
+        "brands": brands,
+        "candidates": out_rows,
+    }
+
+
 def load_existing(path):
+    """기존 후보를 읽는다. 옛 객체 형식과 압축 배열 형식 모두 지원."""
     if not path.exists():
         return {}
     try:
@@ -396,17 +784,42 @@ def load_existing(path):
     except Exception:
         return {}
     rows = data.get("candidates") if isinstance(data, dict) else data
+    channels = data.get("channels") or [] if isinstance(data, dict) else []
+    brands = data.get("brands") or [] if isinstance(data, dict) else []
     out = {}
     for row in rows or []:
-        if isinstance(row, dict) and VIDEO_ID_RE.match(str(row.get("id") or "")):
+        if isinstance(row, list):
+            # [id, 제목, 채널번호, 길이, 추가epoch, 임베드, 상태,
+            #  확인epoch, 곡제목, 가수, 브랜드번호]
+            if len(row) < 11 or not VIDEO_ID_RE.match(str(row[0] or "")):
+                continue
+            rec = {
+                "id": row[0],
+                "title": row[1] or "",
+                "channel": channels[row[2]] if isinstance(row[2], int) and 0 <= row[2] < len(channels) else "",
+                "duration": row[3],
+                "addedAt": _iso(row[4]),
+                "songTitle": row[8] or "",
+                "artist": row[9] or "",
+                "brand": brands[row[10]] if isinstance(row[10], int) and 0 <= row[10] < len(brands) else "",
+            }
+            if row[5] == 1:
+                rec["embed"] = True
+            elif row[5] == -1:
+                rec["embed"] = False
+            if "embed" in rec:
+                rec["embedStatus"] = row[6]
+                rec["embedCheckedAt"] = _iso(row[7])
+            out[rec["id"]] = rec
+        elif isinstance(row, dict) and VIDEO_ID_RE.match(str(row.get("id") or "")):
             out[row["id"]] = row
     return out
 
 
 def main():
     rng = random.Random()
-    queries_per_brand = int(os.environ.get("QUERIES_PER_BRAND", "12"))
-    max_candidates = int(os.environ.get("MAX_CANDIDATES", "50000"))
+    queries_per_brand = int(os.environ.get("QUERIES_PER_BRAND", "36"))
+    max_candidates = int(os.environ.get("MAX_CANDIDATES", "80000"))
     out_path = Path(os.environ.get(
         "CANDIDATES_PATH",
         str(Path(__file__).resolve().parent / "data" / "candidates.json"),
@@ -416,16 +829,39 @@ def main():
     before = len(existing)
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     added = 0
-    source_cursor = rng.randrange(len(SOURCES))
 
+    pool = build_query_pool(existing)
     brands = BRANDS[:]
     rng.shuffle(brands)
+    # 질의를 먼저 만들고(중복 제거) 병렬로 검색한다. 순차 검색은
+    # 죽은 소스 타임아웃이 질의마다 쌓여 몇 분씩 걸렸다.
+    tasks = []
+    seen_queries = set()
+    source_cursor = rng.randrange(len(SOURCES))
     for brand in brands:
-        brand_added = 0
-        for _ in range(queries_per_brand):
-            query = pick_query(rng, brand)
-            items, source = search(rng, query, source_cursor)
+        made = 0
+        tries = 0
+        while made < queries_per_brand and tries < queries_per_brand * 8:
+            tries += 1
+            query = pick_query(rng, brand, pool)
+            if query in seen_queries:
+                continue
+            seen_queries.add(query)
+            tasks.append((brand, query, source_cursor))
             source_cursor += 1
+            made += 1
+    rng.shuffle(tasks)
+    search_workers = int(os.environ.get("SEARCH_WORKERS", "6"))
+    brand_added = {b["key"]: 0 for b in BRANDS}
+    with concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(1, search_workers)) as executor:
+        futures = [executor.submit(search, query, cursor)
+                   for _brand, query, cursor in tasks]
+        for (brand, _query, _cursor), future in zip(tasks, futures):
+            try:
+                items, _source = future.result()
+            except Exception:
+                items = []
             for it in items:
                 vid = it["id"]
                 if not vid or not VIDEO_ID_RE.match(vid) or vid in existing:
@@ -449,12 +885,12 @@ def main():
                     "addedAt": now,
                 }
                 added += 1
-                brand_added += 1
-            time.sleep(0.3)  # 공개 인스턴스 예의상 간격
-        print("%s: +%d곡" % (brand["label"], brand_added))
+                brand_added[detected] += 1
+    for brand in BRANDS:
+        print("%s: +%d곡" % (brand["label"], brand_added[brand["key"]]))
 
-    embed_limit = int(os.environ.get("EMBED_CHECK_LIMIT", "1000"))
-    embed_workers = int(os.environ.get("EMBED_WORKERS", "8"))
+    embed_limit = int(os.environ.get("EMBED_CHECK_LIMIT", "2500"))
+    embed_workers = int(os.environ.get("EMBED_WORKERS", "16"))
     e_ok, e_blocked, e_unknown = check_embeds(
         existing, rng, embed_limit, embed_workers, datetime.now(timezone.utc))
     print("임베드 확인: 가능 %d, 불가 %d, 미확인(오류) %d" % (e_ok, e_blocked, e_unknown))
@@ -472,16 +908,7 @@ def main():
     titled = sum(1 for r in rows if r.get("songTitle"))
     with_artist = sum(1 for r in rows if r.get("artist"))
 
-    payload = {
-        "updatedAt": now,
-        "count": len(rows),
-        "embeddable": sum(1 for r in rows if r.get("embed") is True),
-        "embedBlocked": sum(1 for r in rows if r.get("embed") is False),
-        "embedUnknown": sum(1 for r in rows if "embed" not in r),
-        "titled": titled,
-        "withArtist": with_artist,
-        "candidates": rows,
-    }
+    payload = compact_payload(rows, now)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
@@ -507,6 +934,11 @@ def main():
     print("총 %d곡 (기존 %d + 신규 %d), 임베드 가능 %d / 불가 %d / 미확인 %d -> %s"
           % (len(rows), before, added, payload["embeddable"],
              payload["embedBlocked"], payload["embedUnknown"], out_path))
+
+    # 인기곡 차트: TJ 공식 TOP100을 순위대로 후보와 맞춰 popular.json 생성.
+    # 매일 한 번만(오늘 이미 됐으면 건너뜀). 실패해도 후보 수집 결과는
+    # 그대로 두고 기존 인기곡 파일을 유지하며 다음 수집에서 다시 시도한다.
+    update_popular(rows, out_path, now, datetime.now(timezone.utc))
     return 0
 
 
