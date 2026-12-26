@@ -134,12 +134,13 @@ BRANDS = [
         "pattern": re.compile(r"jw\s*(노래방|karaoke)|jwplay", re.I),
     },
     {
-        # 중간 수준 브랜드: 우선 브랜드 뒤, 후순위 브랜드 앞. 질의 18개.
+        # 후순위 브랜드 SingKAR. 질의 6개.
         "key": "singkar",
         "label": "SingKAR",
         "suffixes": ["SingKAR노래방", "SingKAR"],
         "pattern": re.compile(r"sing\s*kar|싱카", re.I),
-        "queries": 18,
+        "queries": 6,
+        "secondary": True,
     },
     # 후순위 브랜드: 수집은 하되 질의를 적게 돌리고, 본체 전체 메뉴에서는
     # 우선 브랜드 뒤에 놓인다. 초성 사전에는 함께 들어간다.
@@ -1095,6 +1096,28 @@ def main():
         json.dumps(chosung_payload, ensure_ascii=False, separators=(",", ":")),
         encoding="utf-8")
     ctmp.replace(chosung_path)
+    # 채널-브랜드 표: 한 브랜드 곡이 대부분인 채널은 제목 표시가 약해도
+    # 그 브랜드로 볼 수 있게 채널별 대표 브랜드를 따로 만든다.
+    from collections import Counter, defaultdict
+    by_channel = defaultdict(Counter)
+    for row in rows:
+        if row.get("channel") and row.get("brand"):
+            by_channel[row["channel"]][row["brand"]] += 1
+    channel_brands = {}
+    for channel, counter in by_channel.items():
+        total = sum(counter.values())
+        brand, count = counter.most_common(1)[0]
+        if total >= 20 and count / total >= 0.85:
+            channel_brands[channel] = brand
+    channels_path = out_path.parent / "channels.json"
+    channels_payload = {"updatedAt": now, "count": len(channel_brands),
+                        "channels": channel_brands}
+    ktmp = channels_path.with_suffix(".json.tmp")
+    ktmp.write_text(json.dumps(channels_payload, ensure_ascii=False,
+                               separators=(",", ":")), encoding="utf-8")
+    ktmp.replace(channels_path)
+    print("채널-브랜드 표 %d채널 -> %s" % (len(channel_brands), channels_path))
+
     print("제목정리: 제목 %d곡, 가수까지 %d곡, 초성 사전 %d항목 -> %s"
           % (titled, with_artist, len(entries), chosung_path))
     print("총 %d곡 (기존 %d + 신규 %d), 임베드 가능 %d / 불가 %d / 미확인 %d -> %s"
