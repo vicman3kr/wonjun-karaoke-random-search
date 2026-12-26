@@ -2,8 +2,8 @@ name: 무작위 검색 수집
 
 on:
   schedule:
-    # 매시간 17분 (UTC). 정각 혼잡을 피한다.
-    - cron: "17 * * * *"
+    # 15분마다 (UTC 7/22/37/52분). 정각 혼잡을 피한다.
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -31,7 +31,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/candidates.json data/chosung.json
+          git add data/candidates.json data/chosung.json data/popular.json
           if git diff --cached --quiet; then
             echo "새 후보 없음"
           else
