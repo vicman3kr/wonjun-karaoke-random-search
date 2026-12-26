@@ -20,8 +20,8 @@
                      곡은 빼고 검증 대기열도 상한을 둬 기기 부담을 줄인다.
   CANDIDATES_PATH    출력 파일 경로 (기본: 스크립트 옆 data/candidates.json)
   CHOSUNG_PATH       초성 사전 파일 경로 (기본: 후보 파일 옆 chosung.json)
-  EMBED_CHECK_LIMIT  한 번 실행에서 임베드 확인할 곡 수 상한 (기본 2500)
-  EMBED_WORKERS      임베드 확인 동시 요청 수 (기본 16)
+  EMBED_CHECK_LIMIT  한 번 실행에서 임베드 확인할 곡 수 상한 (기본 4000)
+  EMBED_WORKERS      임베드 확인 동시 요청 수 (기본 24)
   POPULAR_PATH       인기곡 차트 파일 경로 (기본: 후보 파일 옆 popular.json)
   POPULAR_LIMIT      인기곡 목록에 담을 곡 수 상한 (기본 48)
   POPULAR_CHART      0이면 TJ 차트 갱신을 건너뜀 (기본 1)
@@ -29,9 +29,11 @@
 
 임베드 확인: YouTube oEmbed 응답으로 판정한다. 200이면 임베드 가능
 (embed=true), 401/403이면 소유자가 임베드를 막은 곡(embed=false),
-404면 삭제·비공개(embed=false, embedStatus=404). 그 외 오류는
-미확인으로 남겨 다음 실행에서 다시 확인한다. 임베드 불가 곡도 지우지
-않고 표시만 한다 — 노래방이 외부재생 후보로 쓸 수 있기 때문이다.
+404면 삭제·비공개로 보고 후보에서 지운다(외부 앱에서도 재생할 수
+없으므로 외부재생 후보로도 쓸 수 없다. 다시 공개되면 검색 수집이
+새로 찾아낸다). 그 외 오류는 미확인으로 남겨 다음 실행에서 다시
+확인한다. 임베드만 막힌 곡(401/403)은 지우지 않고 표시만 한다 —
+노래방이 외부재생 후보로 쓸 수 있기 때문이다.
 썸네일 존재 여부와 Invidious 스트림 목록은 임베드 불가 곡에서도
 나와서 재생 가능 신호로 쓰지 않는다(실측 확인).
 
@@ -278,7 +280,13 @@ def parse_title_artist(title, channel, brand):
     # 제목 앞에 가수 이름이 다시 붙어 있으면 뗀다
     if artist and song_title.startswith(artist + " "):
         song_title = song_title[len(artist):].strip()
+    # "장윤정 /악보/MR"처럼 가수 뒤에 붙은 악보·MR·가사 꼬리 제거
+    artist = re.split(r"\s*/\s*(?:악보|mr|가사|반주)", artist, flags=re.I)[0].strip()
     artist = re.sub(r"\s+노래$", "", artist).strip()
+    # "금영노래방 미소를 띄우며..."처럼 제목 앞 브랜드 머리 제거
+    song_title = re.sub(
+        r"^(?:ky\s*)?(?:금영\s*노래방|태진\s*노래방|tj\s*노래방|은성\s*반주기)\s+",
+        "", song_title, flags=re.I).strip()
     if GENERIC_ARTIST_RE.match(artist) or NOISE_SEG_RE.match(artist):
         artist = ""
     if len(artist) > 40:
@@ -312,6 +320,60 @@ def build_chosung_entries(rows):
             continue
         seen[(song_title, artist)] = [song_title, artist]
     return sorted(seen.values(), key=lambda e: (e[0], e[1]))
+
+def cross_validate_titles(rows):
+    """같은 곡이 여러 브랜드에 있는 점을 이용해 제목·가수를 교차검증한다.
+
+    - 띄어쓰기만 다른 표기(브로콜리너마저/브로콜리 너마저)는 가장 많이
+      쓰인 표기로 통일한다.
+    - 같은 제목에 가수가 강하게 일치하면(3곡 이상, 75% 이상) 가수가
+      비어 있는 곡에 그 가수를 채운다.
+    제목이 같아도 다른 곡일 수 있어, 이미 적힌 가수는 바꾸지 않는다.
+    반환: (표기 통일 수, 가수 채움 수)
+    """
+    from collections import Counter, defaultdict
+
+    def norm(text):
+        return re.sub(r"[^0-9a-z가-힣]", "", str(text or "").lower())
+
+    unified = 0
+    for field in ("songTitle", "artist"):
+        spellings = defaultdict(Counter)
+        for row in rows:
+            value = (row.get(field) or "").strip()
+            if value:
+                spellings[norm(value)][value] += 1
+        canonical = {}
+        for key, counter in spellings.items():
+            if len(counter) > 1:
+                canonical[key] = counter.most_common(1)[0][0]
+        for row in rows:
+            value = (row.get(field) or "").strip()
+            best = canonical.get(norm(value))
+            if value and best and best != value:
+                row[field] = best
+                unified += 1
+
+    votes = defaultdict(Counter)
+    for row in rows:
+        title = (row.get("songTitle") or "").strip()
+        artist = (row.get("artist") or "").strip()
+        if title and artist:
+            votes[norm(title)][artist] += 1
+    filled = 0
+    for row in rows:
+        title = (row.get("songTitle") or "").strip()
+        if not title or (row.get("artist") or "").strip():
+            continue
+        counter = votes.get(norm(title))
+        if not counter:
+            continue
+        total = sum(counter.values())
+        artist, count = counter.most_common(1)[0]
+        if total >= 3 and count / total >= 0.75:
+            row["artist"] = artist
+            filled += 1
+    return unified, filled
 
 
 def pick_query(rng, brand, pool=None):
@@ -460,17 +522,30 @@ def check_embed(vid):
         return None, None
 
 
-def check_embeds(existing, rng, limit, workers, now_dt):
-    """미확인 곡부터, 그다음 30일 넘게 지난 확인을 다시 확인한다."""
+def check_embeds(existing, rng, limit, workers, now_dt, priority_ids=None):
+    """검색될 가능성이 큰 곡부터 임베드를 확인한다.
+
+    순서: ① 인기곡 차트에 오른 곡 중 미확인 ② 새로 수집된 미확인 곡
+    (최근 추가순 — 신곡일수록 검색될 가능성이 크다) ③ 30일 넘게 지난
+    확인의 재확인. 무작위 재확인은 후순위로 밀려, 기기 검색 때 서버
+    확인 결과를 바로 쓸 수 있는 곡이 먼저 쌓인다.
+    """
     if limit <= 0:
         return 0, 0, 0
+    priority_ids = priority_ids or []
+    prio_rank = {vid: i for i, vid in enumerate(priority_ids)}
     unchecked = [r for r in existing.values() if "embed" not in r]
-    rng.shuffle(unchecked)  # 브랜드가 한쪽으로 몰리지 않게
+    # 같은 추가 시각 안에서는 브랜드가 한쪽으로 몰리지 않게 섞은 뒤
+    # 최근 추가순으로 정렬한다(안정 정렬이라 섞인 순서가 유지된다).
+    rng.shuffle(unchecked)
+    unchecked.sort(key=lambda r: r.get("addedAt") or "", reverse=True)
+    unchecked.sort(key=lambda r: prio_rank.get(r["id"], len(prio_rank)))
     stale_before = (now_dt - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
     stale = sorted(
         (r for r in existing.values()
          if "embed" in r and (r.get("embedCheckedAt") or "") < stale_before),
-        key=lambda r: r.get("embedCheckedAt") or "",
+        key=lambda r: (prio_rank.get(r["id"], len(prio_rank)),
+                       r.get("embedCheckedAt") or ""),
     )
     targets = (unchecked + stale)[:limit]
     if not targets:
@@ -492,6 +567,19 @@ def check_embeds(existing, rng, limit, workers, now_dt):
                 blocked += 1
     return ok, blocked, unknown
 
+
+def prune_gone(existing):
+    """삭제·비공개(oEmbed 404)로 확인된 곡을 후보에서 지운다.
+
+    임베드만 막힌 곡(401/403)은 외부재생 후보로 쓸 수 있어 남기지만,
+    사라진 곡은 어디서도 재생할 수 없어 목록에 남길 이유가 없다.
+    지운 곡수를 돌려준다.
+    """
+    gone = [vid for vid, row in existing.items()
+            if row.get("embedStatus") == 404]
+    for vid in gone:
+        del existing[vid]
+    return len(gone)
 
 
 # --- 인기곡 차트 (TJ미디어 공식 TOP100) -----------------------------------
@@ -889,11 +977,27 @@ def main():
     for brand in BRANDS:
         print("%s: +%d곡" % (brand["label"], brand_added[brand["key"]]))
 
-    embed_limit = int(os.environ.get("EMBED_CHECK_LIMIT", "2500"))
-    embed_workers = int(os.environ.get("EMBED_WORKERS", "16"))
+    embed_limit = int(os.environ.get("EMBED_CHECK_LIMIT", "4000"))
+    embed_workers = int(os.environ.get("EMBED_WORKERS", "24"))
+    # 인기곡 차트 곡은 검색될 가능성이 커서 임베드 확인을 먼저 한다.
+    # 차트를 새로 받는 것은 매일 한 번뿐이라, 기존 popular.json의
+    # 곡 id만 읽어 우선순위로 쓴다(추가 요청 없음).
+    priority_ids = []
+    try:
+        popular_path = Path(os.environ.get(
+            "POPULAR_PATH", str(out_path.parent / "popular.json")))
+        popular_data = json.loads(popular_path.read_text(encoding="utf-8"))
+        priority_ids = [r["id"] for r in popular_data.get("songs", [])
+                        if isinstance(r, dict) and r.get("id")]
+    except Exception:
+        priority_ids = []
     e_ok, e_blocked, e_unknown = check_embeds(
-        existing, rng, embed_limit, embed_workers, datetime.now(timezone.utc))
+        existing, rng, embed_limit, embed_workers,
+        datetime.now(timezone.utc), priority_ids=priority_ids)
     print("임베드 확인: 가능 %d, 불가 %d, 미확인(오류) %d" % (e_ok, e_blocked, e_unknown))
+    gone = prune_gone(existing)
+    if gone:
+        print("삭제·비공개 곡 %d곡을 후보에서 지웠습니다" % gone)
 
     rows = sorted(existing.values(), key=lambda r: r.get("addedAt") or "")
     if len(rows) > max_candidates:
@@ -905,6 +1009,8 @@ def main():
             row.get("title"), row.get("channel"), row.get("brand"))
         row["songTitle"] = song_title
         row["artist"] = artist
+    unified, filled = cross_validate_titles(rows)
+    print("교차검증: 표기 통일 %d건, 빈 가수 채움 %d곡" % (unified, filled))
     titled = sum(1 for r in rows if r.get("songTitle"))
     with_artist = sum(1 for r in rows if r.get("artist"))
 
