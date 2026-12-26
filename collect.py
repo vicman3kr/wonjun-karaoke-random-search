@@ -133,6 +133,57 @@ BRANDS = [
         "suffixes": ["JW노래방", "JW Karaoke"],
         "pattern": re.compile(r"jw\s*(노래방|karaoke)|jwplay", re.I),
     },
+    # 후순위 브랜드: 수집은 하되 질의를 적게 돌리고, 본체 전체 메뉴에서는
+    # 우선 브랜드 뒤에 놓인다. 초성 사전에는 함께 들어간다.
+    {
+        "key": "joyful",
+        "label": "조이풀가라오케",
+        "suffixes": ["조이풀가라오케"],
+        "pattern": re.compile(r"조이풀\s*가라오케"),
+        "secondary": True,
+    },
+    {
+        "key": "jjang",
+        "label": "짱가라오케",
+        "suffixes": ["짱가라오케"],
+        "pattern": re.compile(r"짱\s*가라오케"),
+        "secondary": True,
+    },
+    {
+        "key": "magicsing",
+        "label": "매직씽",
+        "suffixes": ["매직씽노래방"],
+        "pattern": re.compile(r"매직씽"),
+        "secondary": True,
+    },
+    {
+        "key": "singit",
+        "label": "싱잇",
+        "suffixes": ["싱잇노래방"],
+        "pattern": re.compile(r"싱잇\s*노래방"),
+        "secondary": True,
+    },
+    {
+        "key": "lala",
+        "label": "라라노래방",
+        "suffixes": ["라라노래방"],
+        "pattern": re.compile(r"라라\s*노래방"),
+        "secondary": True,
+    },
+    {
+        "key": "neongkul",
+        "label": "넝쿨노래방",
+        "suffixes": ["넝쿨노래방"],
+        "pattern": re.compile(r"넝쿨\s*노래방"),
+        "secondary": True,
+    },
+    {
+        "key": "koke",
+        "label": "KOKE노래방",
+        "suffixes": ["KOKE노래방"],
+        "pattern": re.compile(r"\bkoke\b", re.I),
+        "secondary": True,
+    },
     {
         "key": "original",
         "label": "원곡노래방",
@@ -208,7 +259,7 @@ ARTIST_FIRST_BRANDS = {"muse", "original"}
 NOISE_SEG_RE = re.compile(
     r"^(?:ky|tj|jw|ky\s*karaoke|tj\s*karaoke|jw\s*karaoke|jwplay|"
     r"금영\s*노래방|태진\s*노래방|tj\s*노래방|jw\s*노래방|은성\s*(?:노래방|반주기)|"
-    r"뮤즈온라인|모플레이|moplay|원곡\s*노래방|노래방|가라오케|karaoke|"
+    r"뮤즈온라인|모플레이|moplay|원곡\s*노래방|조이풀\s*가라오케|짱\s*가라오케|매직씽(?:\s*노래방)?|싱잇(?:\s*노래방)?|라라\s*노래방|넝쿨\s*노래방|koke(?:\s*노래방)?|노래방|가라오케|karaoke|"
     r"멜로디\s*제거|mr|ar|가사|반주|반주곡|원음|lyrics?|official|공식|"
     r"남자키|여자키|남키|여키|원키|키\s*[+-]?\d+|[+-]\d+\s*키|"
     r"(?:ky|tj)\.?\s*\d+|ost|mv)$",
@@ -230,7 +281,7 @@ def _clean_seg(seg):
     # "원곡노래방 Karaoke MR 가사"처럼 겹친 꼬리도 반복해서 뗀다)
     for _ in range(5):
         new = re.sub(
-            r"\s*(?:원곡\s*노래방|금영\s*노래방|태진\s*노래방|tj\s*노래방|"
+            r"\s*(?:원곡\s*노래방|금영\s*노래방|태진\s*노래방|tj\s*노래방|조이풀\s*가라오케|짱\s*가라오케|매직씽(?:\s*노래방)?|싱잇(?:\s*노래방)?|라라\s*노래방|넝쿨\s*노래방|koke(?:\s*노래방)?|"
             r"노래방|가라오케|karaoke|금영|태진|반주곡?|멜로디\s*제거|"
             r"가사|lyrics?|원음|mr|ar)\s*$",
             "", seg, flags=re.I,
@@ -929,7 +980,8 @@ def main():
     for brand in brands:
         made = 0
         tries = 0
-        while made < queries_per_brand and tries < queries_per_brand * 8:
+        brand_queries = 6 if brand.get("secondary") else queries_per_brand
+        while made < brand_queries and tries < brand_queries * 8:
             tries += 1
             query = pick_query(rng, brand, pool)
             if query in seen_queries:
