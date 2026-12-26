@@ -1096,6 +1096,24 @@ def main():
         json.dumps(chosung_payload, ensure_ascii=False, separators=(",", ":")),
         encoding="utf-8")
     ctmp.replace(chosung_path)
+    # 델타 파일: 최근 7일 안에 새로 들어오거나 삭제 확인된 곡만 따로
+    # 만들어, 기기가 열 때마다 전체 목록을 받지 않아도 되게 한다.
+    # count에는 전체 곡수를 넣어 기기가 서버 총곡수를 알 수 있게 한다.
+    week_ago = datetime.now(timezone.utc).timestamp() - 7 * 86400
+    delta_rows = [r for r in rows
+                  if _epoch(r.get("addedAt")) >= week_ago
+                  or (r.get("embedStatus") == 404
+                      and _epoch(r.get("embedCheckedAt")) >= week_ago)]
+    delta_payload = compact_payload(delta_rows, now)
+    delta_payload["count"] = len(rows)
+    delta_payload["delta"] = True
+    delta_path = out_path.parent / "delta.json"
+    dtmpp = delta_path.with_suffix(".json.tmp")
+    dtmpp.write_text(json.dumps(delta_payload, ensure_ascii=False,
+                                separators=(",", ":")), encoding="utf-8")
+    dtmpp.replace(delta_path)
+    print("델타 파일 %d곡 -> %s" % (len(delta_rows), delta_path))
+
     # 채널-브랜드 표: 한 브랜드 곡이 대부분인 채널은 제목 표시가 약해도
     # 그 브랜드로 볼 수 있게 채널별 대표 브랜드를 따로 만든다.
     from collections import Counter, defaultdict
