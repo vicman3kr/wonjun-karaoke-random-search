@@ -133,6 +133,14 @@ BRANDS = [
         "suffixes": ["JW노래방", "JW Karaoke"],
         "pattern": re.compile(r"jw\s*(노래방|karaoke)|jwplay", re.I),
     },
+    {
+        # 중간 수준 브랜드: 우선 브랜드 뒤, 후순위 브랜드 앞. 질의 18개.
+        "key": "singkar",
+        "label": "SingKAR",
+        "suffixes": ["SingKAR노래방", "SingKAR"],
+        "pattern": re.compile(r"sing\s*kar|싱카", re.I),
+        "queries": 18,
+    },
     # 후순위 브랜드: 수집은 하되 질의를 적게 돌리고, 본체 전체 메뉴에서는
     # 우선 브랜드 뒤에 놓인다. 초성 사전에는 함께 들어간다.
     {
@@ -259,7 +267,7 @@ ARTIST_FIRST_BRANDS = {"muse", "original"}
 NOISE_SEG_RE = re.compile(
     r"^(?:ky|tj|jw|ky\s*karaoke|tj\s*karaoke|jw\s*karaoke|jwplay|"
     r"금영\s*노래방|태진\s*노래방|tj\s*노래방|jw\s*노래방|은성\s*(?:노래방|반주기)|"
-    r"뮤즈온라인|모플레이|moplay|원곡\s*노래방|조이풀\s*가라오케|짱\s*가라오케|매직씽(?:\s*노래방)?|싱잇(?:\s*노래방)?|라라\s*노래방|넝쿨\s*노래방|koke(?:\s*노래방)?|노래방|가라오케|karaoke|"
+    r"뮤즈온라인|모플레이|moplay|원곡\s*노래방|sing\s*kar(?:\s*노래방)?|싱카(?:\s*노래방)?|sing\s*kar(?:\s*노래방)?|싱카(?:\s*노래방)?|조이풀\s*가라오케|짱\s*가라오케|매직씽(?:\s*노래방)?|싱잇(?:\s*노래방)?|라라\s*노래방|넝쿨\s*노래방|koke(?:\s*노래방)?|노래방|가라오케|karaoke|"
     r"멜로디\s*제거|mr|ar|가사|반주|반주곡|원음|lyrics?|official|공식|"
     r"남자키|여자키|남키|여키|원키|키\s*[+-]?\d+|[+-]\d+\s*키|"
     r"(?:ky|tj)\.?\s*\d+|ost|mv)$",
@@ -980,7 +988,7 @@ def main():
     for brand in brands:
         made = 0
         tries = 0
-        brand_queries = 6 if brand.get("secondary") else queries_per_brand
+        brand_queries = brand.get("queries") or (6 if brand.get("secondary") else queries_per_brand)
         while made < brand_queries and tries < brand_queries * 8:
             tries += 1
             query = pick_query(rng, brand, pool)
