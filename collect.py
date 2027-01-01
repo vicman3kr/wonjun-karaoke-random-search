@@ -13,7 +13,7 @@
 환경변수:
   QUERIES_PER_BRAND  브랜드당 질의 수 (기본 36, 15분마다 실행)
   SEARCH_WORKERS     검색 동시 요청 수 (기본 6)
-  MAX_CANDIDATES     후보 보관 상한 (기본 80000, 넘으면 오래된 것부터 제거)
+  MAX_CANDIDATES     후보 보관 상한 (기본 150000, 넘으면 오래된 것부터 제거)
                      후보는 압축 배열 형식(format=2)으로 저장해 곡당
                      약 150바이트라 8만 곡이어도 파일이 약 12MB다.
                      노래방은 첫 화면 뒤 유휴 시간에 받고, 이미 아는
@@ -967,7 +967,7 @@ def load_existing(path):
 def main():
     rng = random.Random()
     queries_per_brand = int(os.environ.get("QUERIES_PER_BRAND", "36"))
-    max_candidates = int(os.environ.get("MAX_CANDIDATES", "80000"))
+    max_candidates = int(os.environ.get("MAX_CANDIDATES", "150000"))
     out_path = Path(os.environ.get(
         "CANDIDATES_PATH",
         str(Path(__file__).resolve().parent / "data" / "candidates.json"),
@@ -1096,10 +1096,10 @@ def main():
         json.dumps(chosung_payload, ensure_ascii=False, separators=(",", ":")),
         encoding="utf-8")
     ctmp.replace(chosung_path)
-    # 델타 파일: 최근 7일 안에 새로 들어오거나 삭제 확인된 곡만 따로
+    # 델타 파일: 최근 2일 안에 새로 들어오거나 삭제 확인된 곡만 따로
     # 만들어, 기기가 열 때마다 전체 목록을 받지 않아도 되게 한다.
     # count에는 전체 곡수를 넣어 기기가 서버 총곡수를 알 수 있게 한다.
-    week_ago = datetime.now(timezone.utc).timestamp() - 7 * 86400
+    week_ago = datetime.now(timezone.utc).timestamp() - 2 * 86400
     delta_rows = [r for r in rows
                   if _epoch(r.get("addedAt")) >= week_ago
                   or (r.get("embedStatus") == 404
