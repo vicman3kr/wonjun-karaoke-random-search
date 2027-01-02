@@ -980,7 +980,7 @@ def itunes_cross_check(rows, out_path, now_iso):
     pair_set = {(t, a) for t, a in pairs}
     counts = Counter((r.get("artist") or "").strip() for r in rows)
     artists = [a for a, c in counts.most_common() if a and c >= 3]
-    artists.sort(key=lambda a: checked.get(a, ""))
+    artists.sort(key=lambda a: (checked.get(a, ""), 0 if re.search(r"[가-힣]", a) else 1))
     todo = artists[:40]
     fetched = 0
     for artist in todo:
