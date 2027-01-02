@@ -958,6 +958,83 @@ def _popular_updated_today(popular_path, now_dt):
     return updated.astimezone(KST).date() == today_kst
 
 
+def itunes_cross_check(rows, out_path, now_iso):
+    """아이튠즈 검색으로 제목·가수를 대조한다 (분당 약 20회 제한 준수).
+
+    실행마다 가수 40명을 골라 조회하고 결과를 data/itunes.json에 누적한다.
+    확인된 (제목, 가수) 쌍과 뒤바뀐 곡은 맞바꾸고, 가수가 빈 곡은
+    같은 제목의 확인된 가수가 하나뿐일 때 채운다.
+    """
+    from collections import Counter
+    path = out_path.parent / "itunes.json"
+    store = {"checked": {}, "pairs": []}
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                store = loaded
+        except Exception:
+            pass
+    checked = store.get("checked") or {}
+    pairs = store.get("pairs") or []
+    pair_set = {(t, a) for t, a in pairs}
+    counts = Counter((r.get("artist") or "").strip() for r in rows)
+    artists = [a for a, c in counts.most_common() if a and c >= 3]
+    artists.sort(key=lambda a: checked.get(a, ""))
+    todo = artists[:40]
+    fetched = 0
+    for artist in todo:
+        url = ("https://itunes.apple.com/search?term="
+               + urllib.parse.quote(artist)
+               + "&entity=song&limit=200")
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "wonjun-karaoke/1.0"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8", "ignore"))
+            for item in data.get("results", []):
+                title = (item.get("trackName") or "").strip()
+                singer = (item.get("artistName") or "").strip()
+                if title and singer and (title, singer) not in pair_set:
+                    pair_set.add((title, singer))
+                    pairs.append([title, singer])
+            fetched += 1
+        except Exception as exc:
+            print("아이튠즈 조회 실패 %s: %s" % (artist, exc), file=sys.stderr)
+        checked[artist] = now_iso
+        time.sleep(3.5)
+    if len(pairs) > 80000:
+        pairs = pairs[-80000:]
+        pair_set = {(t, a) for t, a in pairs}
+    store = {"updatedAt": now_iso, "checked": checked, "pairs": pairs}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(store, ensure_ascii=False, separators=(",", ":")),
+                   encoding="utf-8")
+    tmp.replace(path)
+    def norm(text):
+        return re.sub(r"[^0-9a-z가-힣]", "", str(text or "").lower())
+    verified = {(norm(t), norm(a)) for t, a in pairs}
+    title_artists = {}
+    for t, a in pairs:
+        title_artists.setdefault(norm(t), set()).add(a)
+    swapped = filled = 0
+    for row in rows:
+        title = (row.get("songTitle") or "").strip()
+        artist = (row.get("artist") or "").strip()
+        if title and artist and (norm(artist), norm(title)) in verified \
+                and (norm(title), norm(artist)) not in verified:
+            row["songTitle"], row["artist"] = artist, title
+            swapped += 1
+        elif title and not artist:
+            cands = title_artists.get(norm(title)) or set()
+            if len(cands) == 1:
+                row["artist"] = next(iter(cands))
+                filled += 1
+    print("아이튠즈 대조: 가수 %d명 조회, 확인 쌍 %d개, 뒤바뀜 수정 %d곡, 빈 가수 채움 %d곡"
+          % (fetched, len(pairs), swapped, filled))
+    return swapped, filled
+
+
 def update_popular(rows, out_path, now_iso, now_dt):
     """TJ 차트를 받아 popular.json 을 갱신한다. 실패하면 기존 파일 유지.
 
@@ -1221,6 +1298,10 @@ def main():
     unified, filled = cross_validate_titles(rows)
     print("가수 사전 뒤바뀜 수정 %d곡" % swapped)
     print("교차검증: 표기 통일 %d건, 빈 가수 채움 %d곡" % (unified, filled))
+    try:
+        itunes_cross_check(rows, out_path, now)
+    except Exception as exc:
+        print("아이튠즈 대조 실패, 건너뜀: %s" % exc, file=sys.stderr)
     titled = sum(1 for r in rows if r.get("songTitle"))
     with_artist = sum(1 for r in rows if r.get("artist"))
 
